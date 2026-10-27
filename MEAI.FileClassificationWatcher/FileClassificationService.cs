@@ -284,27 +284,27 @@ namespace MEAI.FileClassificationWatcher
                 if (ShouldIgnore(path)) return;
 
                 // Give the writing app a moment to finish the initial write before we act.
+                // Give the writing app a moment to finish the initial write before we act.
                 await Task.Delay(500);
                 var fileInfo = new FileInfo(path);
-                if (!fileInfo.Exists) return; // e.g. a temp file that got renamed/deleted already
+                if (!fileInfo.Exists) return;
 
-                if (fileInfo.LastWriteTime < fileInfo.CreationTime.AddSeconds(-1))
-                {
-                    // Ignore the Created event. 
-                    // The file will still generate Changed events as it pastes, which will correctly 
-                    // route to QueueCloseWatch() and prompt the user only AFTER the paste is completely finished.
-                    return;
-                }
+                if (LooksLikeUntouchedCopy(path)) return; // small files are already finished by now
 
                 if (OfficeDocumentClassifier.IsOfficeFormat(path))
                 {
-                    // Office files can't be touched via COM automation while the app that
-                    // just created them still has the file open — a brand-new .docx is
-                    // open in the user's own Word window the instant it exists. Route
-                    // through the same close-detection queue used for edits instead of
-                    // prompting immediately; the prompt happens once the file is actually
-                    // released, same as HandleOfficeFileClosedAsync for a later edit.
+                    // The copy check is repeated after release inside WatchForReleaseAsync.
                     QueueCloseWatch(path);
+                    return;
+                }
+
+                // Non-Office files used to go straight to the prompt here. A paste that is still being
+                // written hasn't received its original timestamps yet, so it looked brand new.
+                if (!await WaitUntilWrittenAsync(path, TimeSpan.FromSeconds(30))) return;
+                if (LooksLikeUntouchedCopy(path))
+                {
+                    var fi = new FileInfo(path);
+                    Logger.LogInfo($"OnCreated: '{path}' is a pasted copy (LastWrite {fi.LastWriteTime:O} < Created {fi.CreationTime:O}) - no prompt.");
                     return;
                 }
 
@@ -340,6 +340,23 @@ namespace MEAI.FileClassificationWatcher
             }
         }
 
+        // Polls until the file stops growing and can be opened exclusively (the copy has finished),
+        // or the timeout passes. Returns false only if the file disappeared meanwhile.
+        private static async Task<bool> WaitUntilWrittenAsync(string path, TimeSpan timeout)
+        {
+            var deadline = DateTime.UtcNow + timeout;
+            long lastSize = -1;
+            while (DateTime.UtcNow < deadline)
+            {
+                if (!File.Exists(path)) return false;
+                long size = -1;
+                try { size = new FileInfo(path).Length; } catch (IOException) { }
+                if (size >= 0 && size == lastSize && IsFileReleased(path)) return true;
+                lastSize = size;
+                await Task.Delay(500);
+            }
+            return File.Exists(path);
+        }
         private void OnChanged(string path)
         {
             if (ShouldIgnore(path)) return;
@@ -646,6 +663,12 @@ namespace MEAI.FileClassificationWatcher
                         return;
                     }
                 }
+                try
+                {
+                    var fi = new FileInfo(path);
+                    Logger.LogInfo($"HandleOfficeFileClosedAsync: prompting for '{path}' (isNew={isNew}, Created={fi.CreationTime:O}, LastWrite={fi.LastWriteTime:O}).");
+                }
+                catch { }
 
                 ClassificationLevel? selected = null;
                 ClassificationLevel? preselect = currentLevel; // updated on each Back so re-showing the picker remembers the last choice, not resets to the original
