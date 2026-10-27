@@ -36,7 +36,7 @@ namespace MEAI.FileClassificationWatcher
         private readonly ConcurrentDictionary<string, CancellationTokenSource> _pendingCloseWatches = new();
         private readonly ConcurrentDictionary<string, DateTime> _selfAppliedUtc =
             new(StringComparer.OrdinalIgnoreCase);
-        private static readonly TimeSpan SelfWriteSuppressWindow = TimeSpan.FromSeconds(38);
+        private static readonly TimeSpan SelfWriteSuppressWindow = TimeSpan.FromSeconds(20);
         private readonly ConcurrentDictionary<string, byte> _inFlight =
                         new(StringComparer.OrdinalIgnoreCase);
         // Tracks whichever ClassificationPromptForm is currently open for a given path, so
@@ -170,9 +170,12 @@ namespace MEAI.FileClassificationWatcher
             // COM save in OfficeDocumentClassifier.Apply — otherwise the tool
             // re-prompts itself in an infinite loop on the file it just wrote.
             // In ShouldIgnore:
-            if (_selfAppliedUtc.TryGetValue(path, out var selfWriteTime)
-                && File.GetLastWriteTimeUtc(path) == selfWriteTime)
-                return true; // this Changed event is exactly the write we just made
+            if (_selfAppliedUtc.TryGetValue(path, out var appliedAt))
+            {
+                if (DateTime.UtcNow - appliedAt < SelfWriteSuppressWindow)
+                    return true;                       // echo of our own write, still inside the window
+                _selfAppliedUtc.TryRemove(path, out _); // window expired, drop the entry
+            }
 
             try
             {
@@ -739,8 +742,17 @@ namespace MEAI.FileClassificationWatcher
 
                 var levelChanged = newLevel.ToString() != currentFromApi;
 
-                _selfAppliedUtc[path] = DateTime.UtcNow; // mark BEFORE Apply's save can fire its echo
-                var applied = OfficeDocumentClassifier.Apply(path, newLevel, passwordAction, knownPassword);
+                bool applied;
+                try
+                {
+                    applied = OfficeDocumentClassifier.Apply(path, newLevel, passwordAction, knownPassword);
+                }
+                finally
+                {
+                    // Stamp AFTER the write finishes (success or failure). Echo events arrive after the
+                    // save, so a window starting at the end of Apply() is what actually covers them.
+                    _selfAppliedUtc[path] = DateTime.UtcNow;
+                }
 
                 if (!applied)
                 {
