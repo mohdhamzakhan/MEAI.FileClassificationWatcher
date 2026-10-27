@@ -44,6 +44,7 @@ namespace MEAI.FileClassificationWatcher
         // instead of leaving it open alongside a fresh one for the new name.
         private readonly ConcurrentDictionary<string, ClassificationPromptForm> _activePrompts =
                         new(StringComparer.OrdinalIgnoreCase);
+        private static readonly TimeSpan MovedInAge = TimeSpan.FromMinutes(2);
         public FileClassificationService(WatcherConfig config)
         {
             _config = config;
@@ -103,28 +104,95 @@ namespace MEAI.FileClassificationWatcher
 
                 watcher.Renamed += (_, e) =>
                 {
-                    // Both paths must be canonical: the dictionaries below are keyed by the
-                    // canonical form, so a raw drive-letter path would never match an entry.
                     var oldPath = PathNormalizer.Canonical(e.OldFullPath);
                     var newPath = PathNormalizer.Canonical(e.FullPath);
 
-                    // Cancel any in-flight watch for the OLD path — it's about to point at a
-                    // file that no longer exists (classic Explorer "New file" flow: create,
-                    // then immediately rename while still in the inline-edit box).
                     if (_pendingCloseWatches.TryRemove(oldPath, out var staleCts))
                         staleCts.Cancel();
-
-                    // If a prompt is already open for the old name, force-close it instead of
-                    // leaving it alongside a fresh prompt for the new name.
                     if (_activePrompts.TryRemove(oldPath, out var staleForm))
-                        staleForm.Supersede(); // safe from any thread — marshals internally
+                        staleForm.Supersede();
 
-                    OnChanged(newPath);
+                    // Already-classified file renamed/moved: carry the classification over instead of
+                    // treating the new name as an unclassified file. Only when there is nothing to carry
+                    // over do we fall through to the normal flow (e.g. Explorer's "New file" rename).
+                    Task.Run(async () =>
+                    {
+                        try
+                        {
+                            if (!await TryCarryOverClassificationAsync(oldPath, newPath))
+                                OnChanged(newPath);
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.LogError($"Rename handling failed for '{oldPath}' -> '{newPath}'", ex);
+                            OnChanged(newPath); // fail toward the old behaviour
+                        }
+                    });
                 };
 
                 _watchers.Add(watcher);
             }
         }
+
+        // Returns true when nothing further should happen for newPath (carried over, or not ours),
+        // false when the normal classification flow should run.
+        private async Task<bool> TryCarryOverClassificationAsync(string oldPath, string newPath)
+        {
+            // Same decision OnChanged would make: not monitored / not owned by this user / excluded.
+            // The ownership check also stops every machine watching a shared folder from logging
+            // the same rename.
+            if (ShouldIgnore(newPath)) return true;
+
+            var oldGuid = ClassificationSidecar.DeterministicDocumentGuid(oldPath);
+            var oldRaw = await _api.GetLatestClassificationAsync(oldGuid);
+            var level = ClassificationLevelExtensions.Parse(oldRaw);
+            if (level == null) return false; // never classified under the old name
+
+            var newGuid = ClassificationSidecar.DeterministicDocumentGuid(newPath);
+
+            // Secret/TopSecret files: the password lives in PasswordStore keyed by GUID. Without
+            // this the renamed file would look "not yet passworded" and ask for a password again.
+            var pwd = PasswordStore.TryGet(oldGuid);
+            if (pwd != null)
+            {
+                PasswordStore.Save(newGuid, pwd);
+                PasswordStore.Delete(oldGuid);
+            }
+
+            // Plain files: move the sidecar along with the file.
+            var oldSidecar = ClassificationSidecar.Load(oldPath);
+            if (oldSidecar != null)
+            {
+                oldSidecar.DocumentGuid = newGuid;
+                oldSidecar.LastContentHash = TryHash(newPath);
+                oldSidecar.Save(newPath);
+                ClassificationSidecar.Delete(oldPath);
+            }
+
+            await _api.LogAsync(new ClassificationLogEntry
+            {
+                Application = AppNameFor(newPath),
+                DocumentName = Path.GetFileName(newPath),
+                DocumentPath = newPath,
+                DocumentGuid = newGuid,
+                ActionType = "Renamed",
+                PreviousClassification = level.Value.ToString(),
+                Classification = level.Value.ToString()
+            });
+
+            Logger.LogInfo($"Rename: '{oldPath}' -> '{newPath}' keeps {level} - no prompt.");
+            return true;
+        }
+
+        private static string AppNameFor(string path) =>
+            Path.GetExtension(path).ToLowerInvariant() switch
+            {
+                ".docx" or ".doc" => "Word",
+                ".xlsx" or ".xls" => "Excel",
+                ".pptx" or ".ppt" => "PowerPoint",
+                ".pdf" => "PDF",
+                _ => "File"
+            };
 
         // Keeps only the outermost folders after resolving mapped drives to their UNC paths.
         private static List<string> DistinctRoots(IEnumerable<string> folders)
@@ -305,6 +373,14 @@ namespace MEAI.FileClassificationWatcher
                 {
                     var fi = new FileInfo(path);
                     Logger.LogInfo($"OnCreated: '{path}' is a pasted copy (LastWrite {fi.LastWriteTime:O} < Created {fi.CreationTime:O}) - no prompt.");
+                    return;
+                }
+
+                // Created long ago but only just appeared here: it was moved in, not newly created.
+                var created = new FileInfo(path).CreationTime;
+                if (DateTime.Now - created > MovedInAge)
+                {
+                    Logger.LogInfo($"OnCreated: '{path}' was created {created:O} - moved in, not a new file. No prompt.");
                     return;
                 }
 
