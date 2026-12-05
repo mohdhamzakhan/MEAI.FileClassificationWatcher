@@ -20,6 +20,9 @@ namespace MEAI.FileClassificationWatcher
             "$Recycle.Bin", "System Volume Information",
             "node_modules", ".git", "bin", "obj"
         };
+        // Already-classified files only: ask for confirmation on every Nth close instead of every
+        // close. Comes from the central settings JSON like the other values. 1 or less = every time.
+        public int ConfirmEveryNthEdit { get; set; } = 10;
 
         // Automatically populated with all local and mapped network drives.
         // If your JSON includes a "WatchedFolders" array, it will OVERWRITE this list.

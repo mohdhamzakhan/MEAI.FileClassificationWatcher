@@ -45,6 +45,7 @@ namespace MEAI.FileClassificationWatcher
         private readonly ConcurrentDictionary<string, ClassificationPromptForm> _activePrompts =
                         new(StringComparer.OrdinalIgnoreCase);
         private static readonly TimeSpan MovedInAge = TimeSpan.FromMinutes(2);
+        private readonly ConfirmCounterStore _confirmCounters = new();
         public FileClassificationService(WatcherConfig config)
         {
             _config = config;
@@ -155,6 +156,7 @@ namespace MEAI.FileClassificationWatcher
             var pwd = PasswordStore.TryGet(oldGuid);
             if (pwd != null)
             {
+                _confirmCounters.Move(oldGuid, newGuid);
                 PasswordStore.Save(newGuid, pwd);
                 PasswordStore.Delete(oldGuid);
             }
@@ -244,6 +246,7 @@ namespace MEAI.FileClassificationWatcher
                     return true;                       // echo of our own write, still inside the window
                 _selfAppliedUtc.TryRemove(path, out _); // window expired, drop the entry
             }
+            if (UnchangedSinceLastHandled(path)) return true;
 
             try
             {
@@ -344,7 +347,24 @@ namespace MEAI.FileClassificationWatcher
 
             return false;
         }
+        private readonly ConcurrentDictionary<string, (DateTime LastWriteUtc, long Length)> _lastHandledState =
+    new(StringComparer.OrdinalIgnoreCase);
 
+        private static (DateTime LastWriteUtc, long Length)? Snapshot(string path)
+        {
+            try
+            {
+                var fi = new FileInfo(path);
+                return fi.Exists ? (fi.LastWriteTimeUtc, fi.Length) : null;
+            }
+            catch { return null; }
+        }
+
+        // True if the file is exactly as we left it after our last attempt on it.
+        private bool UnchangedSinceLastHandled(string path) =>
+            _lastHandledState.TryGetValue(path, out var saved)
+            && Snapshot(path) is { } now
+            && now == saved;
         private async Task OnCreated(string path)
         {
             try
@@ -555,9 +575,9 @@ namespace MEAI.FileClassificationWatcher
 
                     if (IsFileReleased(path))
                     {
-                        if (LooksLikeUntouchedCopy(path))
+                        if (LooksLikeUntouchedCopy(path) || UnchangedSinceLastHandled(path))
                         {
-                            Logger.LogInfo($"WatchForReleaseAsync: '{path}' looks like an untouched copy — skipping prompt.");
+                            Logger.LogInfo($"WatchForReleaseAsync: '{path}' unchanged since last handled — skipping prompt.");
                             return;
                         }
 
@@ -629,6 +649,17 @@ namespace MEAI.FileClassificationWatcher
                               ?? ClassificationLevelExtensions.Parse(sidecar.Classification)
                               ?? ClassificationLevel.Confidential;
 
+                bool alreadyClassified =
+                    ClassificationLevelExtensions.Parse(currentFromApi) != null ||
+                    ClassificationLevelExtensions.Parse(sidecar.Classification) != null;
+
+                if (alreadyClassified && !_confirmCounters.ShouldPrompt(documentGuid, _config.ConfirmEveryNthEdit))
+                {
+                    Logger.LogInfo($"HandlePossibleCloseAsync: '{path}' already classified - not asking again yet.");
+                    ClassificationSidecar.Delete(path);
+                    return;
+                }
+
                 ClassificationLevel? selected = null;
                 var thread = new Thread(() =>
                 {
@@ -670,7 +701,7 @@ namespace MEAI.FileClassificationWatcher
                     PreviousClassification = previous,
                     Classification = selected.Value.ToString()
                 });
-
+                _confirmCounters.Reset(documentGuid);
                 // The file is closed and its classification is confirmed/logged to the DB —
                 // the sidecar's only job (avoiding re-prompts mid-edit) is done, so clean it up
                 // rather than leaving a hidden file behind once the user is finished with it.
@@ -735,9 +766,15 @@ namespace MEAI.FileClassificationWatcher
                                 Classification = embedded.Value.ToString()
                             });
                         }
-                        Logger.LogInfo($"'{path}' already classified ({embedded?.ToString() ?? "encrypted"}) — copy/move, no prompt.");
+                        Logger.LogInfo($"'{path}' already classified ({embedded?.ToString() ?? "encrypted"}) — copy/move, no prompt."); 
+                        if (Snapshot(path) is { } copySnap) _lastHandledState[path] = copySnap;
                         return;
                     }
+                }
+                if (!isNew && !_confirmCounters.ShouldPrompt(documentGuid, _config.ConfirmEveryNthEdit))
+                {
+                    Logger.LogInfo($"HandleOfficeFileClosedAsync: '{path}' already classified ({currentLevel}) - not asking again yet (every {_config.ConfirmEveryNthEdit} edits).");
+                    return;
                 }
                 try
                 {
@@ -850,7 +887,8 @@ namespace MEAI.FileClassificationWatcher
                 {
                     // Stamp AFTER the write finishes (success or failure). Echo events arrive after the
                     // save, so a window starting at the end of Apply() is what actually covers them.
-                    _selfAppliedUtc[path] = DateTime.UtcNow;
+                    _selfAppliedUtc[path] = DateTime.UtcNow; 
+                    if (Snapshot(path) is { } snap) _lastHandledState[path] = snap;
                 }
 
                 if (!applied)
@@ -877,6 +915,7 @@ namespace MEAI.FileClassificationWatcher
                     PreviousClassification = currentFromApi,
                     Classification = newLevel.ToString()
                 });
+                _confirmCounters.Reset(documentGuid); // prompted and applied successfully - start counting again
             }
             finally
             {
